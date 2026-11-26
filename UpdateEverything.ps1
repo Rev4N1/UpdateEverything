@@ -15,7 +15,8 @@
       user run is shown live in the elevated window.
     - Machine apps: "winget upgrade --scope machine" from the elevated session.
     - Microsoft Store: asks the Store itself for app updates (what its "Get
-      updates" button does), which catches Store apps winget does not know about,
+      updates" button does) and then about each installed Store app one by one
+      (the search alone skips some), which catches Store apps winget does not know about,
       waits for them to install and reports each one. Skipped with the reason when
       a policy blocks Store downloads.
     - Windows Update: Windows Update Agent COM API, including drivers.
@@ -477,12 +478,14 @@ function Update-StoreApps {
         $mgr      = [Activator]::CreateInstance($mgrType)
 
         Write-Log 'Searching the Store for app updates...'
+        $opts = $null
         try {
             # Windows 10 1809+: ask the Store to download and install what it finds
             $opts = [Activator]::CreateInstance([type]::GetType("$ns.AppUpdateOptions$suffix", $true))
             $opts.AutomaticallyDownloadAndInstallUpdateIfFound = $true
             $op = $mgr.SearchForAllUpdatesAsync('', '', $opts)
         } catch {
+            $opts = $null
             $op = $mgr.SearchForAllUpdatesAsync()
         }
         $items = @(Wait-WinRt -Operation $op -ResultType $listType | ForEach-Object { $_ })
@@ -494,9 +497,55 @@ function Update-StoreApps {
         return
     }
 
+    # The search above skips some apps the Store itself lists as updatable (seen with
+    # Movies & TV), so also ask about every installed Store app one by one, the way
+    # its product page does. The Store product ID comes from the Store catalog.
+    $seen = @{}
+    foreach ($i in $items) { $seen[$i.PackageFamilyName] = $true }
+    $packages = @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object {
+        $_.SignatureKind -eq 'Store' -and -not $_.IsFramework -and -not $_.IsResourcePackage -and
+        -not $seen.ContainsKey($_.PackageFamilyName) } | Sort-Object PackageFamilyName -Unique)
+    Write-Log "Checking $($packages.Count) installed Store app(s) one by one..."
+    $unchecked = New-Object System.Collections.Generic.List[string]
+    foreach ($p in $packages) {
+        $pfn = $p.PackageFamilyName
+        try {
+            $productId = $null
+            try {
+                $uri = 'https://displaycatalog.mp.microsoft.com/v7.0/products/lookup?alternateId=PackageFamilyName' +
+                       "&value=$([uri]::EscapeDataString($pfn))&market=US&languages=en-us&fieldsTemplate=browse"
+                $productId = @((Invoke-RestMethod -Uri $uri -UseBasicParsing -TimeoutSec 20 -ErrorAction Stop).Products)[0].ProductId
+            } catch { }
+            if ($productId) {
+                $op = if ($opts) { $mgr.SearchForUpdatesAsync($productId, '', '', '', $opts) }
+                      else       { $mgr.SearchForUpdatesAsync($productId, '') }
+            } else {
+                $op = $mgr.UpdateAppByPackageFamilyNameAsync($pfn)
+            }
+            $found = Wait-WinRt -Operation $op -ResultType $itemType -TimeoutSeconds 60
+            if ($found -and -not $seen.ContainsKey($found.PackageFamilyName)) {
+                $seen[$found.PackageFamilyName] = $true
+                $items += $found
+            }
+        } catch {
+            # 0x803FB112: the Store does not offer this package (system parts such as
+            # Windows Security, winget's own sources), so there is nothing to check
+            if ($_.Exception.HResult -eq [int]0x803FB112) { continue }
+            $unchecked.Add(('{0} (0x{1:X8})' -f ($pfn -split '_')[0], $_.Exception.HResult))
+        }
+    }
+    if ($unchecked.Count) {
+        Write-Log ("Could not check {0} app(s): {1}" -f $unchecked.Count, ($unchecked -join ', ')) Warn
+    }
+
     if ($items.Count -eq 0) {
-        Write-Log 'No Store app updates found.' Ok
-        Add-Summary 'Store apps' 'OK' 'Nothing to update'
+        if ($unchecked.Count) {
+            Write-Log 'No Store app updates found, but some apps could not be checked.' Warn
+            Add-Summary 'Store apps' 'Warning' "Nothing found, $($unchecked.Count) app(s) not checked"
+        } else {
+            Write-Log 'No Store app updates found.' Ok
+            Add-Summary 'Store apps' 'OK' 'Nothing to update'
+        }
         return
     }
 
@@ -536,7 +585,9 @@ function Update-StoreApps {
         }
     }
     $status = if ($fail -eq 0) { 'OK' } elseif ($ok -gt 0) { 'Partial' } else { 'Failed' }
-    Add-Summary 'Store apps' $status "$ok updated, $fail failed"
+    $detail = "$ok updated, $fail failed"
+    if ($unchecked.Count) { $detail += ", $($unchecked.Count) not checked" }
+    Add-Summary 'Store apps' $status $detail
 }
 
 # Settings that say "no drivers from Windows Update". Windows' own update
@@ -814,4 +865,4 @@ if ($script:RebootRequired) {
 }
 
 if ($Elevated -and -not $NoPause) { Read-Host 'Press Enter to close' | Out-Null }
-exit $exitCode
+exit $exitCode
