@@ -7,7 +7,7 @@ One self-contained PowerShell script that fully updates a Windows PC: per-user a
 1. **Self-elevates** into Windows PowerShell 5.1. If you start it from PowerShell 7, it relaunches in 5.1.
 2. **User and Store apps.** For every logged-on user, a temporary scheduled task runs `winget upgrade --all --scope user` *as that user, without elevation*. Store (MSIX) apps get updated through the `msstore` source. Each user's output streams live into the elevated window.
 3. **Machine apps.** Runs `winget upgrade --all --scope machine` elevated.
-4. **Store apps.** Asks the Store itself for updates (the same thing its "Get updates" button does), then asks about each installed Store app one by one, because that search skips some apps the Store lists as updatable. It catches apps that winget doesn't know about, waits for them to install and reports each one. If a policy blocks Store downloads (for example "Do not connect to any Windows Update Internet locations", which the Store goes through), the step is skipped and the policy is named.
+4. **Store apps.** Asks the Store itself for updates (the same thing its "Get updates" button does). It catches apps that winget doesn't know about, waits for them to install and reports each one. If a policy blocks Store downloads (for example "Do not connect to any Windows Update Internet locations", which the Store goes through), the step is skipped and the policy is named.
 5. **Windows Update.** Uses the Windows Update Agent COM API directly (`Microsoft.Update.Session`): search, download, then a quiet install, with a result for each update.
 
 At the end it prints a summary table. If an update needs a restart, it can reboot for you.
