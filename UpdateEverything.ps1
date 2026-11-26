@@ -14,8 +14,10 @@
       packages, so they are covered here too (msstore source). The output of each
       user run is shown live in the elevated window.
     - Machine apps: "winget upgrade --scope machine" from the elevated session.
-    - Microsoft Store: additionally triggers the Store's own update scan, which
-      catches Store apps winget does not know about (installs in the background).
+    - Microsoft Store: asks the Store itself for app updates (what its "Get
+      updates" button does), which catches Store apps winget does not know about,
+      waits for them to install and reports each one. Skipped with the reason when
+      a policy blocks Store downloads.
     - Windows Update: Windows Update Agent COM API, including drivers.
 
     winget in the elevated account: if App Installer was never registered for that
@@ -36,7 +38,7 @@
     Do not run the machine-wide winget upgrade.
 
 .PARAMETER SkipStore
-    Do not trigger the Store's own update scan.
+    Do not run the Store's own app update.
 
 .PARAMETER SkipWindowsUpdate
     Do not run Windows Update.
@@ -57,6 +59,9 @@
 
 .PARAMETER UserTimeoutMinutes
     Maximum time for each user's app update run (default 90).
+
+.PARAMETER StoreTimeoutMinutes
+    Maximum time to wait for Store app updates to finish (default 30).
 
 .PARAMETER Reboot
     Restart automatically (60 s countdown) if any update needs it.
@@ -88,6 +93,7 @@ param(
     [ValidatePattern('^(\d{2}H\d)?$')][string]$TargetRelease,
     [switch]$IncludeUnknown,
     [int]$UserTimeoutMinutes = 90,
+    [int]$StoreTimeoutMinutes = 30,
     [switch]$Reboot,
     [switch]$NoPause,
     [Parameter(DontShow)][switch]$Elevated,
@@ -407,23 +413,130 @@ function Update-MachineApps {
     else             { Add-Summary 'Machine apps' 'Partial' ('Exit code 0x{0:X8}' -f $code) }
 }
 
-function Update-StoreApps {
-    Write-Log 'Microsoft Store update scan' Section
-    try {
-        $r = Get-CimInstance -Namespace 'root\cimv2\mdm\dmmap' `
-                             -ClassName 'MDM_EnterpriseModernAppManagement_AppManagement01' -ErrorAction Stop |
-             Invoke-CimMethod -MethodName UpdateScanMethod -ErrorAction Stop
-        if ($r.ReturnValue -eq 0) {
-            Write-Log 'Store update scan triggered. Remaining Store apps will update in the background.' Ok
-            Add-Summary 'Store scan' 'OK' 'Triggered (installs in background)'
-        } else {
-            Write-Log "Store scan returned $($r.ReturnValue)." Warn
-            Add-Summary 'Store scan' 'Warning' "ReturnValue $($r.ReturnValue)"
-        }
-    } catch {
-        Write-Log "Could not trigger the Store scan: $($_.Exception.Message)" Warn
-        Add-Summary 'Store scan' 'Failed' $_.Exception.Message
+# Settings under which the Store cannot download anything. Store apps are
+# delivered through Windows Update, so blocking its internet locations blocks
+# them too (installs fail with 0x8024500C).
+function Get-StoreBlockReason {
+    $checks = @(
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+           Name = 'DoNotConnectToWindowsUpdateInternetLocations'; Value = 1
+           Why  = 'policy "Do not connect to any Windows Update Internet locations" (HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\DoNotConnectToWindowsUpdateInternetLocations = 1)' },
+        @{ Path = 'HKLM:\SOFTWARE\Microsoft\PolicyManager\current\device\Update'
+           Name = 'DoNotConnectToWindowsUpdateInternetLocations'; Value = 1
+           Why  = 'MDM policy DoNotConnectToWindowsUpdateInternetLocations' },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\WindowsStore'
+           Name = 'RemoveWindowsStore'; Value = 1
+           Why  = 'policy "Turn off the Store application"' },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\WindowsStore'
+           Name = 'DisableStoreApps'; Value = 1
+           Why  = 'policy "Disable all apps from Microsoft Store"' }
+    )
+    foreach ($c in $checks) {
+        $v = (Get-ItemProperty -Path $c.Path -Name $c.Name -ErrorAction SilentlyContinue).($c.Name)
+        if ($null -ne $v -and [int]$v -eq $c.Value) { return $c.Why }
     }
+    return $null
+}
+
+function Wait-WinRt {
+    param($Operation, [type]$ResultType, [int]$TimeoutSeconds = 300)
+    $asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
+        $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1
+    $task = $asTask.MakeGenericMethod($ResultType).Invoke($null, @($Operation))
+    try {
+        if (-not $task.Wait($TimeoutSeconds * 1000)) { throw 'Timed out waiting for the Store.' }
+    } catch [System.AggregateException] {
+        $e = $_.Exception
+        while ($e.InnerException) { $e = $e.InnerException }
+        throw $e
+    }
+    $task.Result
+}
+
+function Update-StoreApps {
+    Write-Log 'Microsoft Store apps' Section
+
+    $why = Get-StoreBlockReason
+    if ($why) {
+        Write-Log "Store updates are blocked on this PC by the $why. The Store cannot download anything while it is set." Warn
+        Add-Summary 'Store apps' 'Skipped' 'Blocked by policy (see above)'
+        return
+    }
+
+    # Same call as the Store's "Get updates" button, so the downloads can be followed
+    # and reported (the MDM UpdateScanMethod only queues a background scan and
+    # reports success even when nothing gets installed).
+    try {
+        Add-Type -AssemblyName System.Runtime.WindowsRuntime -ErrorAction Stop
+        $ns       = 'Windows.ApplicationModel.Store.Preview.InstallControl'
+        $suffix   = ', Windows.ApplicationModel.Store.Preview, ContentType=WindowsRuntime'
+        $mgrType  = [type]::GetType("$ns.AppInstallManager$suffix", $true)
+        $itemType = [type]::GetType("$ns.AppInstallItem$suffix", $true)
+        $listType = [System.Collections.Generic.IReadOnlyList``1].MakeGenericType($itemType)
+        $mgr      = [Activator]::CreateInstance($mgrType)
+
+        Write-Log 'Searching the Store for app updates...'
+        try {
+            # Windows 10 1809+: ask the Store to download and install what it finds
+            $opts = [Activator]::CreateInstance([type]::GetType("$ns.AppUpdateOptions$suffix", $true))
+            $opts.AutomaticallyDownloadAndInstallUpdateIfFound = $true
+            $op = $mgr.SearchForAllUpdatesAsync('', '', $opts)
+        } catch {
+            $op = $mgr.SearchForAllUpdatesAsync()
+        }
+        $items = @(Wait-WinRt -Operation $op -ResultType $listType | ForEach-Object { $_ })
+    } catch {
+        $e = $_.Exception
+        while ($e.InnerException) { $e = $e.InnerException }
+        Write-Log ("Store update search failed: {0} (0x{1:X8})" -f $e.Message, $e.HResult) Error
+        Add-Summary 'Store apps' 'Failed' ('Search error 0x{0:X8}' -f $e.HResult)
+        return
+    }
+
+    if ($items.Count -eq 0) {
+        Write-Log 'No Store app updates found.' Ok
+        Add-Summary 'Store apps' 'OK' 'Nothing to update'
+        return
+    }
+
+    $name = { param($i) ($i.PackageFamilyName -split '_')[0] }
+    foreach ($i in $items) { Write-Log "Queued:   $(& $name $i)" }
+
+    $done     = 'Completed', 'Canceled', 'Error'
+    $deadline = (Get-Date).AddMinutes($StoreTimeoutMinutes)
+    $last     = @{}
+    do {
+        Start-Sleep -Seconds 3
+        $pending = 0
+        foreach ($i in $items) {
+            $s     = $i.GetCurrentStatus()
+            $state = "$($s.InstallState)"
+            if ($state -notin $done) { $pending++ }
+            $key = $i.PackageFamilyName
+            if ($last[$key] -ne $state) {
+                $last[$key] = $state
+                if ($state -notin $done) { Write-Log ("  {0}: {1}" -f (& $name $i), $state) }
+            }
+        }
+    } until ($pending -eq 0 -or (Get-Date) -gt $deadline)
+
+    $ok = 0; $fail = 0
+    foreach ($i in $items) {
+        $s     = $i.GetCurrentStatus()
+        $state = "$($s.InstallState)"
+        if ($state -eq 'Completed') {
+            $ok++
+            Write-Log ("{0,-22} {1}" -f 'Updated', (& $name $i)) Ok
+        } else {
+            $fail++
+            $detail = if ($state -eq 'Error' -and $s.ErrorCode) { ' (0x{0:X8})' -f $s.ErrorCode.HResult }
+                      elseif ($state -notin $done) { ' (still running, timed out)' } else { '' }
+            Write-Log ("{0,-22} {1}{2}" -f $state, (& $name $i), $detail) Error
+        }
+    }
+    $status = if ($fail -eq 0) { 'OK' } elseif ($ok -gt 0) { 'Partial' } else { 'Failed' }
+    Add-Summary 'Store apps' $status "$ok updated, $fail failed"
 }
 
 # Settings that say "no drivers from Windows Update". Windows' own update

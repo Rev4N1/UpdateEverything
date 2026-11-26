@@ -7,7 +7,7 @@ One self-contained PowerShell script that fully updates a Windows PC: per-user a
 1. **Self-elevates** into Windows PowerShell 5.1. If you start it from PowerShell 7, it relaunches in 5.1.
 2. **User and Store apps.** For every logged-on user, a temporary scheduled task runs `winget upgrade --all --scope user` *as that user, without elevation*. Store (MSIX) apps get updated through the `msstore` source. Each user's output streams live into the elevated window.
 3. **Machine apps.** Runs `winget upgrade --all --scope machine` elevated.
-4. **Store scan.** Triggers the Store's own update scan through the MDM WMI bridge. It catches apps that winget doesn't know about, and they install in the background.
+4. **Store apps.** Asks the Store itself for updates (the same thing its "Get updates" button does). It catches apps that winget doesn't know about, waits for them to install and reports each one. If a policy blocks Store downloads (for example "Do not connect to any Windows Update Internet locations", which the Store goes through), the step is skipped and the policy is named.
 5. **Windows Update.** Uses the Windows Update Agent COM API directly (`Microsoft.Update.Session`): search, download, then a quiet install, with a result for each update.
 
 At the end it prints a summary table. If an update needs a restart, it can reboot for you.
@@ -58,12 +58,13 @@ Unblock-File .\UpdateEverything.ps1
 | `-Exclude` | Windows Update titles to skip. Matches any part of the title (literal, case-insensitive). |
 | `-SkipUserApps` | Don't update per-user or Store apps for logged-on users. |
 | `-SkipMachineApps` | Skip the machine-wide winget upgrade. |
-| `-SkipStore` | Don't trigger the Store update scan. |
+| `-SkipStore` | Don't run the Store's own app update. |
 | `-SkipWindowsUpdate` | Skip Windows Update. |
 | `-SkipDrivers` | Windows Update installs software updates only, no drivers. This happens automatically when a policy ("Do not include drivers with Windows Updates", "Turn off Windows Update device driver searching", driver search order) or Device installation settings turn off drivers from Windows Update. |
 | `-TargetRelease` | Temporarily set `TargetReleaseVersionInfo` (for example `26H2`) so that an optional or pinned feature update is offered. The previous policy values are restored afterwards. |
 | `-IncludeUnknown` | Let winget upgrade packages whose installed version it can't determine. |
 | `-UserTimeoutMinutes` | Maximum time for each user's app run. Default: 90. |
+| `-StoreTimeoutMinutes` | Maximum time to wait for Store app updates to finish. Default: 30. |
 | `-Reboot` | If a restart is needed, restart after a 60-second countdown (`shutdown /a` cancels it). |
 | `-NoPause` | Don't wait for Enter at the end. Use this for unattended runs. |
 
