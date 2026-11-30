@@ -22,21 +22,29 @@ If App Installer was never registered for the elevated profile, the script regis
 
 ## Quick start
 
-Paste this into any PowerShell window. You don't need to open it as admin, because the script asks for elevation itself:
+Paste this into any PowerShell window. You don't need to open it as admin, because the script asks for elevation itself. It downloads the script to a file and runs it from there:
+
+```powershell
+irm https://raw.githubusercontent.com/Rev4N1/UpdateEverything/main/UpdateEverything.ps1 -OutFile "$env:TEMP\UpdateEverything.ps1"; & "$env:TEMP\UpdateEverything.ps1"
+```
+
+Parameters go at the end, for example `& "$env:TEMP\UpdateEverything.ps1" -Reboot`. To keep the script, download it to a fixed folder (for example `C:\Tools`) and run it from there.
+
+### Running from memory (`irm | iex`)
+
+The script can also run straight from memory:
 
 ```powershell
 irm https://raw.githubusercontent.com/Rev4N1/UpdateEverything/main/UpdateEverything.ps1 | iex
 ```
 
-To pass parameters, use this form instead:
-
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Rev4N1/UpdateEverything/main/UpdateEverything.ps1))) -Reboot
 ```
 
-When the script runs from memory, it saves itself to `%TEMP%`, elevates from that file, and deletes the file when it's done. Your window stays open, and `$LASTEXITCODE` holds the result.
+In that case it saves itself to `%TEMP%`, elevates from that file, and deletes the file when it's done. Your window stays open, and `$LASTEXITCODE` holds the result.
 
-> As with any `irm | iex` command, you're running code straight from the internet. Read the script first if you don't trust the source.
+> Endpoint protection such as SentinelOne flags `irm | iex`, because running downloaded code straight from memory is a common malware pattern. On managed PCs, use the download-and-run command above. With either command you're running code from the internet, so read the script first if you don't trust the source.
 
 ## Usage
 
